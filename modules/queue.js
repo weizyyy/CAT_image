@@ -2,7 +2,7 @@
 import { slLog } from './log.js';
 import { settings, getSTContext, getActiveMode, isEnglishMode } from './settings.js';
 import { setImageActionState, showGeneratedImage } from './render.js';
-import { generateImage } from './comfyui.js';
+import { generateImage, recoverComfyImage } from './comfyui.js';
 import { cleanPromptForMode } from './text-utils.js';
 import { getChatId } from './archive.js';
 import { galleryAdd } from './gallery.js';
@@ -11,6 +11,8 @@ var imageQueue = [];
 var queueRunning = false;
 const pendingBlocks = new Map();
 const cancelledAutoBlocks = new Set();
+// Failed submissions survive card redraws for this page session.
+const failedImages = new Map();
 let activeTask;
 
 function liveButton(task) {
@@ -21,7 +23,7 @@ function liveButton(task) {
 }
 function resetButton(task) {
     const btn = liveButton(task);
-    if (btn?.[0]) setImageActionState(btn[0]);
+    if (btn?.[0]) setImageActionState(btn[0], failedImages.has(task.failureKey) ? 'error' : undefined);
 }
 function cancelTask(task) {
     if (task.cancelled) return;
@@ -45,12 +47,18 @@ async function processImageQueue() {
         return processImageQueue();
     }
     slLog('排队处理:', task.id, '剩余:', imageQueue.length);
+    let submission = task.previousSubmission;
     try {
-        var workflow = task.workflow;
-        var prompt = task.prompt;
-        // Anime 模式强制清理中文（删空则保留原文，防空提示词）
-        if (!task.promptIsFinal && isEnglishMode(task.mode)) { var _clean = cleanPromptForMode(prompt, task.mode); if (_clean) prompt = _clean; }
-        var result = await generateImage(workflow, prompt, { signal: task.controller.signal, mode: task.mode, promptIsFinal: task.promptIsFinal });
+        const signal = task.controller.signal;
+        let result = submission && await recoverComfyImage(submission, signal);
+        if (result) slLog('已从 ComfyUI 取回原图:', task.id);
+        if (!result) {
+            if (submission) slLog('ComfyUI 原图不可获取，重新提交:', task.id);
+            let prompt = task.prompt;
+            if (!task.promptIsFinal && isEnglishMode(task.mode)) prompt = cleanPromptForMode(prompt, task.mode) || prompt;
+            result = await generateImage(task.workflow, prompt, { signal, mode: task.mode, promptIsFinal: task.promptIsFinal,
+                onSubmit: job => { submission = job; } });
+        }
         if (task.cancelled) return;
         galleryAdd(result.url, {
             kind: task.custom ? 'portrait' : 'chat',
@@ -71,13 +79,20 @@ async function processImageQueue() {
             // 重新绑定点击，恢复按钮功能
             slLog('排队完成:', task.id);
         }
+        failedImages.delete(task.failureKey);
     } catch (e) {
         if (task.cancelled) return;
         if (task.custom) {
             if (task.custom.onFail) task.custom.onFail(e);
             slLog('排队失败(任务):', task.id, e.message);
         } else {
-            if (task.btn?.[0]) setImageActionState(task.btn[0], 'error');
+            if (task.failureKey) {
+                failedImages.delete(task.failureKey);
+                failedImages.set(task.failureKey, submission);
+                if (failedImages.size > 256) failedImages.delete(failedImages.keys().next().value);
+            }
+            const btn = liveButton(task);
+            if (btn?.[0]) setImageActionState(btn[0], 'error');
             slLog('排队失败:', task.id, e.message);
         }
     } finally {
@@ -88,15 +103,17 @@ async function processImageQueue() {
 }
 
 export function enqueueChatImage({ btn, blockId, prompt, mode, scene, chatKey = getChatId(), isCurrent }, automatic = false) {
-    if (automatic && blockId && cancelledAutoBlocks.has(blockId)) return false;
+    const failureKey = blockId && JSON.stringify([chatKey, blockId]);
+    if (automatic && blockId && (cancelledAutoBlocks.has(blockId) || failedImages.has(failureKey))) return false;
     if (blockId && pendingBlocks.has(blockId)) {
         if (btn?.[0]) resumeImageButton(btn[0]);
         return false;
     }
     if (blockId) cancelledAutoBlocks.delete(blockId);
     const id = 'g_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5);
+    const previousSubmission = btn?.[0]?.dataset.slState === 'error' ? failedImages.get(failureKey) : undefined;
     if (btn?.[0]) setImageActionState(btn[0], 'queued');
-    const task = { id, btn, blockId, prompt, mode, workflow: settings.cWf, scene, chatKey, isCurrent };
+    const task = { id, btn, blockId, prompt, mode, workflow: settings.cWf, scene, chatKey, isCurrent, failureKey, previousSubmission };
     if (blockId) pendingBlocks.set(blockId, task);
     imageQueue.push(task);
     slLog('入队:', id, '队列长度:', imageQueue.length);
@@ -120,8 +137,12 @@ export function enqueueTask(id, prompt, onSuccess, onFail, { promptIsFinal = fal
 export function isImagePending(blockId) { return pendingBlocks.has(blockId); }
 
 export function resumeImageButton(button) {
-    const task = pendingBlocks.get(button.dataset.slid);
-    if (!task) return;
+    const blockId = button.dataset.slid;
+    const task = pendingBlocks.get(blockId);
+    if (!task) {
+        if (failedImages.has(JSON.stringify([getChatId(), blockId]))) setImageActionState(button, 'error');
+        return;
+    }
     task.btn = jQuery(button);
     if (button.dataset.slState !== 'queued') setImageActionState(button, 'queued');
 }

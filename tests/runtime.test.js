@@ -871,6 +871,122 @@ test('cancel image queue sends native cancellation for the submitted job and dro
     settings.cUrl = savedUrl;
 });
 
+test('ComfyUI timeout is configurable in seconds without changing the assistant timeout', async t => {
+    const { fillSubPanel } = await import('../modules/ui/sub-panels.js');
+    const { generateImage } = await import('../modules/comfyui.js');
+    const { getComfyTimeout } = await import('../modules/settings.js');
+    const body = jQuery('<div>').appendTo(document.body);
+    const saved = settings.comfyTimeout;
+    const savedFetch = fetch;
+    const delays = [];
+    const schedule = globalThis.setTimeout;
+    t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+        delays.push(ms);
+        return schedule(fn, ms === 42000 ? 0 : ms, ...args);
+    });
+    fetch = async (url, { signal } = {}) => {
+        if (url.endsWith('/workflows')) return Response.json([]);
+        assert.equal(url, '/api/sd/comfy/generate');
+        return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    };
+    try {
+        settings.comfyTimeout = null;
+        fillSubPanel('comfy', body);
+        const field = body.find('#sl_comfy_timeout');
+        assert.equal(field.val(), '180');
+        field.val('42').trigger('change');
+        assert.equal(getComfyTimeout(), 42);
+        assert.equal(extensionPreferences.cat_image.comfyTimeout, 42);
+        assert.equal(settings.cTimeout, 180);
+        await assert.rejects(generateImage('{}', 'test'), /ComfyUI生成超时\(42s\)/);
+        assert.ok(delays.includes(42000));
+        field.val('0').trigger('change');
+        assert.equal(field.val(), '42');
+        field.val('').trigger('change');
+        assert.equal(field.val(), '180');
+        assert.equal(getComfyTimeout(), 180);
+    } finally {
+        body.remove(); fetch = savedFetch; settings.comfyTimeout = saved;
+    }
+});
+
+test('retry recovers the exact failed job through native view before submitting a new job', async () => {
+    const { enqueueGen, resumeImageButton, clearQueue, getQueueStatus } = await import('../modules/queue.js');
+    const { renderEnhancedLite, setEnqueueGen } = await import('../modules/render.js');
+    const { imgCacheGetById } = await import('../modules/cache.js');
+    const originalUrl = 'https://comfy.example.test/relay/api/';
+    const replacementUrl = 'https://new-comfy.example.test/';
+    const saved = { cUrl: settings.cUrl, autoGen: settings.autoGen, cWf: settings.cWf };
+    const savedFetch = fetch;
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9lAAAAAASUVORK5CYII=';
+    const source = '[img:甲][img:乙]';
+    const blocks = '[image:甲]【提示词】甲画面【/提示词】[image:乙]【提示词】乙画面【/提示词】';
+    const key = 'retry-native-test';
+    const requests = [], jobs = [], uploads = [];
+    const buttons = () => Array.from(document.querySelectorAll('.sl_img_btn'));
+    const render = () => renderEnhancedLite(jQuery('.mes_text'), blocks, key, source, { autoGenerate: true });
+    fetch = async (url, options) => {
+        if (url === '/api/files/upload') return Response.json({ path: '/archive.json' });
+        if (url === '/api/images/upload') {
+            uploads.push(JSON.parse(options.body));
+            return Response.json({ path: '/image-' + uploads.length + '.png' });
+        }
+        if (url === '/api/sd/comfy/generate') {
+            const request = JSON.parse(options.body);
+            jobs.push({ url: request.url, id: JSON.parse(request.prompt).prompt_id });
+            requests.push('generate');
+            return jobs.length <= 2 ? new Response('upstream timeout', { status: 504 }) : Response.json({ data: png });
+        }
+        const target = new URL(url);
+        assert.equal(target.origin, new URL(originalUrl).origin);
+        if (target.pathname.startsWith('/relay/api/history/')) {
+            const id = target.pathname.split('/').at(-1);
+            const index = jobs.findIndex(job => job.id === id);
+            assert.ok(index === 0 || index === 1);
+            requests.push('history-' + index);
+            return Response.json({ [id]: { outputs: { 7: { images: [{ filename: '原 图 ' + index + '.png', subfolder: 'batch/1', type: 'output' }] } } } });
+        }
+        assert.equal(target.pathname, '/relay/api/view');
+        assert.equal(target.searchParams.get('subfolder'), 'batch/1');
+        assert.equal(target.searchParams.get('type'), 'output');
+        if (target.searchParams.get('filename') === '原 图 0.png') {
+            requests.push('view-0');
+            return new Response(Buffer.from(png, 'base64'), { headers: { 'Content-Type': 'image/png' } });
+        }
+        assert.equal(target.searchParams.get('filename'), '原 图 1.png');
+        requests.push('view-1');
+        return new Response('', { status: 404 });
+    };
+    try {
+        Object.assign(settings, { cUrl: originalUrl, cWf: '{}', autoGen: 1 });
+        setEnqueueGen(enqueueGen);
+        show(source); render();
+        await waitUntil(() => buttons().every(button => button.dataset.slState === 'error'));
+        assert.equal(jobs.length, 2);
+        settings.cUrl = replacementUrl;
+        show(source); render(); buttons().forEach(resumeImageButton);
+        assert.equal(jobs.length, 2);
+        assert.ok(buttons().every(button => button.dataset.slState === 'error'));
+        buttons()[0].click();
+        await waitUntil(() => !!imgCacheGetById(key + '#0') && !getQueueStatus().running);
+        assert.equal(jobs.length, 2);
+        assert.equal(imgCacheGetById(key + '#0'), '/image-1.png');
+        assert.equal(uploads[0].image, png);
+        buttons()[1].click();
+        await waitUntil(() => !!imgCacheGetById(key + '#1') && !getQueueStatus().running);
+        assert.deepEqual(requests, ['generate', 'generate', 'history-0', 'view-0', 'history-1', 'view-1', 'generate']);
+        assert.equal(jobs[2].url, replacementUrl);
+        assert.notEqual(jobs[2].id, jobs[1].id);
+        assert.equal(imgCacheGetById(key + '#1'), '/image-2.png');
+        buttons()[0].click();
+        await waitUntil(() => imgCacheGetById(key + '#0') === '/image-3.png' && !getQueueStatus().running);
+        assert.deepEqual(requests.slice(7), ['generate']);
+        assert.equal(jobs.length, 4);
+    } finally {
+        clearQueue(); fetch = savedFetch; Object.assign(settings, saved);
+    }
+});
+
 const mossLayout = (caption, text) => ({
     summary: { meta: ['visual novel event CG'], canvas: 'single', caption },
     items: [

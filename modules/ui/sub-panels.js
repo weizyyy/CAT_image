@@ -1,7 +1,7 @@
 // ── SillyImage Lab 子面板（AI 助理 / ComfyUI / 高级选项） ──
 import { CAT } from './theme.js';
 import { toast, esc, escAttr, sbtn, fi } from './utils.js';
-import { settings, getDefaults, saveSettings, getSTHeaders } from '../settings.js';
+import { settings, getDefaults, saveSettings, getSTHeaders, getComfyTimeout, MAX_COMFY_TIMEOUT } from '../settings.js';
 import { STYLE_PRESETS } from '../comfyui.js';
 import { renderAuxPanel } from './aux-panel.js';
 import { pushPage } from './panel.js';  // 分层导航（仅函数体内使用，运行时安全）
@@ -17,6 +17,7 @@ export function fillSubPanel(type, body) {
   } else if (type === "comfy") {
     var h = '<div style="margin-bottom:8px;"><div style="font-size:11px;color:' + CAT.sub + ';margin-bottom:2px;">🎨 ComfyUI 地址</div><input id="sl_comfy_url" type="text" value="' + escAttr(settings.cUrl || "http://localhost:8181") + '" style="' + f + '"></div>';
     h += '<div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;"><button id="sl_test_comfy" style="' + sbtn(CAT.accent) + '">🐾 测试连接</button><span id="sl_comfy_status" style="font-size:11px;color:' + CAT.sub + ';"></span></div>';
+    h += '<div style="margin-bottom:8px;"><label for="sl_comfy_timeout" style="font-size:11px;color:' + CAT.sub + ';">生成超时（秒）</label><input id="sl_comfy_timeout" type="number" min="1" max="' + MAX_COMFY_TIMEOUT + '" step="1" value="' + getComfyTimeout() + '" style="' + f + '"></div>';
     h += '<div style="font-size:11px;color:' + CAT.sub + ';margin-bottom:2px;">📂 工作流（下拉选中即切换，不用重新导入）</div>';
     h += '<select id="sl_wf_sel" style="' + f + 'margin-bottom:6px;"></select>';
     h += '<div style="display:flex;gap:4px;margin-bottom:6px;flex-wrap:wrap;"><button id="sl_wf_save" style="' + sbtn(CAT.green) + 'font-size:10px;">💾 保存</button><button id="sl_wf_save_as" style="' + sbtn(CAT.green) + 'font-size:10px;">➕ 另存为</button><button id="sl_wf_rename" style="' + sbtn(CAT.sub) + 'font-size:10px;">✏️ 重命名</button><button id="sl_wf_del" style="' + sbtn(CAT.red) + 'font-size:10px;">🗑 删除</button><button id="sl_wf_refresh" style="' + sbtn(CAT.sub) + 'font-size:10px;">🔄 刷新</button></div>';
@@ -27,6 +28,13 @@ export function fillSubPanel(type, body) {
     h += "</select>";
     body.html(h);
     jQuery("#sl_comfy_url").on("change input", function () { settings.cUrl = jQuery(this).val(); saveSettings(); });
+    body.find('#sl_comfy_timeout').on('change', function () {
+      if (this.validity.valid) {
+        settings.comfyTimeout = this.value === '' ? null : this.valueAsNumber;
+        saveSettings();
+      }
+      this.value = getComfyTimeout();
+    });
     jQuery("#sl_test_comfy").on("click", async function () { var b = jQuery(this), s = jQuery("#sl_comfy_status"); b.prop("disabled", true).text("测试中..."); try { var r = await fetch("/api/sd/comfy/ping", { method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, getSTHeaders()), body: JSON.stringify({ url: jQuery("#sl_comfy_url").val() }) }); if (r.ok) { var d = await r.json().catch(function () { return {}; }); s.css({ color: CAT.green }).text("已连接" + (d.device ? " (" + d.device + ")" : "")); toast("success", "ComfyUI 连上啦~ ✨"); } else { var txt = await r.text().catch(function () { return ""; }); s.css({ color: CAT.red }).text("HTTP " + r.status); toast("error", "连接失败喵~"); } } catch (e) { s.css({ color: CAT.red }).text("连不上"); toast("error", "连不上喵…"); } b.prop("disabled", false).text("🔌 测试连接"); });
     // ── 工作流库：本地存档(settings.workflows) + ComfyUI服务器端(可选) ──
     if (!settings.workflows) settings.workflows = {};

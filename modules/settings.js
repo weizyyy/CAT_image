@@ -4,6 +4,12 @@ export const MOSS_IMAGE_CG_MODE = 'moss_image';
 export const MOSS_IMAGE_FREE_MODE = 'moss_image_free';
 export const GEMINI_AUX_URL = 'https://aiplatform.googleapis.com';
 const defaultMossCanvas = { width: 1536, height: 864 };
+export const MAX_COMFY_TIMEOUT = Math.floor(0x7fffffff / 1000);
+
+export function getComfyTimeout() {
+    const seconds = Number(settings.comfyTimeout ?? settings.cTimeout);
+    return Number.isInteger(seconds) && seconds > 0 && seconds <= MAX_COMFY_TIMEOUT ? seconds : 180;
+}
 
 export function isMossImageMode(mode) {
     return mode === MOSS_IMAGE_CG_MODE || mode === MOSS_IMAGE_FREE_MODE;
@@ -27,6 +33,7 @@ export function getDefaults() {
         autoGen: 1,
         cUrl: 'http://localhost:8181',
         cTimeout: 180,
+        comfyTimeout: null,
         cWf: '',
         cWfName: '',
         auxProfiles: [],

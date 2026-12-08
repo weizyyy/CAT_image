@@ -1,7 +1,7 @@
 import { workflowRequest } from './workflow-template.js';
 // ── SillyImage Lab 🎨 ComfyUI连接 通信 ──
 import { slLog } from './log.js';
-import { settings, getSTHeaders, saveSettings, escapeHtml, getActiveMode, isEnglishMode, isMossImageMode } from './settings.js';
+import { settings, getSTHeaders, saveSettings, escapeHtml, getActiveMode, isEnglishMode, isMossImageMode, getComfyTimeout } from './settings.js';
 import { uploadImageToST } from './cache.js';
 import { getCharacterName } from './archive.js';
 import { rosterEntries } from './roster.js';
@@ -189,7 +189,56 @@ async function cancelComfyJob(comfyUrl, promptId) {
     }
 }
 
-export async function generateImage(workflow, prompt, { signal, mode = getActiveMode(), promptIsFinal = false } = {}) {
+export async function recoverComfyImage({ comfyUrl, promptId }, signal) {
+    signal?.throwIfAborted();
+    let dataUrl;
+    try {
+        const base = new URL(comfyUrl);
+        base.hash = '';
+        const path = base.pathname.replace(/\/+$/, '');
+        const history = new URL(base);
+        history.pathname = path + '/history/' + encodeURIComponent(promptId);
+        const deadline = AbortSignal.timeout(10000);
+        const options = { credentials: 'omit', redirect: 'error', cache: 'no-store',
+            signal: signal ? AbortSignal.any([signal, deadline]) : deadline };
+        const response = await fetch(history.href, options);
+        if (!response.ok) return;
+        const outputs = (await response.json())?.[promptId]?.outputs;
+        const view = new URL(base);
+        view.pathname = path + '/view';
+        for (const output of Object.values(outputs ?? {})) {
+            const files = [...(Array.isArray(output?.images) ? output.images : []),
+                ...(Array.isArray(output?.gifs) ? output.gifs : [])];
+            for (const file of files) {
+                if (typeof file?.filename !== 'string' || !file.filename) continue;
+                view.searchParams.set('filename', file.filename);
+                view.searchParams.set('subfolder', file.subfolder ?? '');
+                view.searchParams.set('type', file.type || 'output');
+                const image = await fetch(view.href, options);
+                if (!image.ok) continue;
+                const mime = image.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+                const format = /^image\/(png|jpeg|gif|webp|avif|bmp)$/.exec(mime)?.[1] ??
+                    ((!mime || mime === 'application/octet-stream') && /\.(png|jpe?g|gif|webp|avif|bmp)$/i.exec(file.filename)?.[1]?.toLowerCase());
+                if (!format) continue;
+                const bytes = new Uint8Array(await image.arrayBuffer());
+                if (!bytes.length) continue;
+                const chunks = [];
+                for (let offset = 0; offset < bytes.length; offset += 16384) {
+                    chunks.push(String.fromCharCode(...bytes.subarray(offset, offset + 16384)));
+                }
+                dataUrl = 'data:image/' + (format === 'jpg' ? 'jpeg' : format) + ';base64,' + btoa(chunks.join(''));
+                break;
+            }
+            if (dataUrl) break;
+        }
+    } catch {
+        signal?.throwIfAborted();
+    }
+    signal?.throwIfAborted();
+    if (dataUrl) return storeImage(dataUrl, signal);
+}
+
+export async function generateImage(workflow, prompt, { signal, mode = getActiveMode(), promptIsFinal = false, onSubmit } = {}) {
     signal?.throwIfAborted();
     // 最终组装（模型输出 / 画风预设 / 艺术家风格）——
     // 与面板"提示词"里显示的完全同源
@@ -206,9 +255,11 @@ export async function generateImage(workflow, prompt, { signal, mode = getActive
         nativeCancellation = cancelComfyJob(comfyUrl, promptId);
     };
     signal?.addEventListener('abort', cancel, { once: true });
-    var timer2 = setTimeout(function() { ctrl2.abort(); }, (settings.cTimeout || 180) * 1000);
+    const timeout = getComfyTimeout();
+    var timer2 = setTimeout(function() { ctrl2.abort(); }, timeout * 1000);
     var response, data;
     try {
+        onSubmit?.({ comfyUrl, promptId });
         response = await fetch('/api/sd/comfy/generate', {
             method: 'POST',
             headers: Object.assign({ 'Content-Type': 'application/json' }, getSTHeaders()),
@@ -219,7 +270,7 @@ export async function generateImage(workflow, prompt, { signal, mode = getActive
         data = await response.json();
     } catch (e) {
         signal?.throwIfAborted();
-        throw new Error(e && e.name === 'AbortError' ? 'ComfyUI生成超时(' + ((settings.cTimeout || 180)) + 's)' : (e ? e.message : 'fetch失败'));
+        throw new Error(e && e.name === 'AbortError' ? 'ComfyUI生成超时(' + timeout + 's)' : (e ? e.message : 'fetch失败'));
     } finally {
         clearTimeout(timer2);
         signal?.removeEventListener('abort', cancel);
@@ -227,7 +278,10 @@ export async function generateImage(workflow, prompt, { signal, mode = getActive
     }
     signal?.throwIfAborted();
     if (!data.data) throw new Error('无输出');
-    var dataUrl = 'data:image/' + (data.format || 'png') + ';base64,' + data.data;
+    return storeImage('data:image/' + (data.format || 'png') + ';base64,' + data.data, signal);
+}
+
+async function storeImage(dataUrl, signal) {
     try {
         var path = await uploadImageToST(dataUrl, signal);
         signal?.throwIfAborted();

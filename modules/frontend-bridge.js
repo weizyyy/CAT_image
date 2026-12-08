@@ -6,6 +6,7 @@ import { getChatId } from './archive.js';
 import { runRosterPipeline } from './pipeline/roster-pipeline.js';
 import { scanCoordinator, generationBusy, reanalyzeSlot, getMsgKey, reuseGalleryImages, saveImageRevision } from './scanner.js';
 import { renderEnhancedLite, extractImgBlocksFromEnhanced, buildImgCard, bindImageButtonsIn } from './render.js';
+import { resumeImageButton } from './queue.js';
 import { fingerprint, tokenizePlaceholders, replaceTokens } from './placeholders.js';
 import { locateMarkers } from './dom-placeholders.js';
 import { getPrompt } from '../prompts/loader.js';
@@ -91,10 +92,16 @@ function renderRecord(record) {
     const ids = record.slots.map(slot => slot.id);
     const blocks = record.slots.map((slot, index) => slot.enhanced && extractImgBlocksFromEnhanced(
         slot.enhanced, record.key, index, ids, record.mode)[0]);
-    return renderEnhancedLite(jQuery(record.root), blocks, record.key, record.text, {
+    const mounted = renderEnhancedLite(jQuery(record.root), blocks, record.key, record.text, {
         autoGenerate: !generationBusy() && record === newestRecord && record.callId > autoAfterCall && record.autoEligible,
         onReanalyze: (index, button) => retryFrontendSlot(record, index, button),
     });
+    if (mounted) {
+        for (const button of record.root.querySelectorAll('.sl_img_btn[data-slid]')) {
+            if (button.closest('[data-sl-slot]')?.dataset.slSlot.startsWith(record.key + '#')) resumeImageButton(button);
+        }
+    }
+    return mounted;
 }
 
 function retryFrontendSlot(record, index, button) {
